@@ -1,0 +1,243 @@
+"""
+Ethical Phishing Simulation Platform - Minimal Flask App
+File: ethical-phishing-simulation-flask-app.py
+Purpose: Safe, educational phishing simulation platform for consensual security training.
+IMPORTANT: Use only in lab environments and with explicit written consent from all recipients.
+This example intentionally avoids credential harvesting and any advice on evading detection.
+It sends benign emails linking to an educational landing page and records opens/clicks.
+
+Features included:
+- SQLite schema and helper to create tables: users, campaigns, messages, events
+- Add test users (with consent flag)
+- Create a campaign and message template (jinja)
+- Send emails via configured SMTP (environment variables)
+- Track opens via a 1x1 tracking pixel endpoint (/track/open/<event_id>.png)
+- Track clicks by redirecting with a tracking token (/track/click/<token>) to an educational landing page
+- Dashboard endpoints to show simple analytics (open rate, click rate) as JSON
+- Safety: landing page displays educational content and does NOT request passwords or PII
+
+Run: set SMTP_SERVER, SMTP_PORT, SMTP_USER, SMTP_PASS env vars, then `python ethical-phishing-simulation-flask-app.py`
+
+"""
+
+from flask import Flask, request, g, render_template_string, redirect, url_for, send_file, jsonify
+import sqlite3
+import os
+import smtplib
+from email.message import EmailMessage
+from datetime import datetime
+import io
+import uuid
+
+APP_DB = 'phishsim.db'
+SMTP_SERVER = os.environ.get('SMTP_SERVER')
+SMTP_PORT = int(os.environ.get('SMTP_PORT', 587))
+SMTP_USER = os.environ.get('SMTP_USER')
+SMTP_PASS = os.environ.get('SMTP_PASS')
+FROM_ADDR = os.environ.get('FROM_ADDR', SMTP_USER or 'phishing-sim@example.com')
+
+app = Flask(__name__)
+
+# ------------------- Database helpers -------------------
+
+def get_db():
+    db = getattr(g, '_database', None)
+    if db is None:
+        db = g._database = sqlite3.connect(APP_DB)
+        db.row_factory = sqlite3.Row
+    return db
+
+@app.teardown_appcontext
+def close_connection(exception):
+    db = getattr(g, '_database', None)
+    if db is not None:
+        db.close()
+
+def init_db():
+    db = get_db()
+    with app.open_resource(None, mode='r') as f:
+        pass
+
+    # Create tables
+    db.executescript('''
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY,
+        email TEXT UNIQUE,
+        name TEXT,
+        consent INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS campaigns (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        created_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY,
+        campaign_id INTEGER,
+        subject TEXT,
+        body_template TEXT,
+        sent_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER,
+        message_id INTEGER,
+        event_type TEXT,
+        token TEXT,
+        created_at TEXT
+    );
+    ''')
+    db.commit()
+
+# ------------------- Safe sample templates -------------------
+EMAIL_TEMPLATE = """
+Hello {{ name }},
+
+This is a security awareness exercise run by the IT security team. Click the link below to view a short training.
+
+{{ link }}
+
+If you did not expect this or want to opt out, reply to this email or contact security-team@example.com.
+
+Thank you,
+Security Team
+"""
+
+LANDING_PAGE = """
+<!doctype html>
+<title>Security Awareness - Training</title>
+<h1>Security Awareness Exercise</h1>
+<p>Thanks for participating. This is a safe training exercise to help the organisation improve security.</p>
+<ul>
+  <li>Why phishing works</li>
+  <li>Signs to watch for</li>
+  <li>How to report suspicious emails</li>
+</ul>
+<p>This page intentionally does not ask for passwords or other private information.</p>
+<p><strong>Takeaway:</strong> If an email asks for your password or personal data, do not provide it — report it instead.</p>
+"""
+
+# ------------------- Utility functions -------------------
+
+def log_event(user_id, message_id, event_type, token=None):
+    db = get_db()
+    db.execute('INSERT INTO events (user_id, message_id, event_type, token, created_at) VALUES (?, ?, ?, ?, ?)',
+               (user_id, message_id, event_type, token or '', datetime.utcnow().isoformat()))
+    db.commit()
+
+# ------------------- Routes -------------------
+
+@app.route('/setup')
+def setup():
+    init_db()
+    return 'DB initialized'
+
+@app.route('/add_user', methods=['POST'])
+def add_user():
+    email = request.form.get('email')
+    name = request.form.get('name', '')
+    consent = int(request.form.get('consent', 0))
+    if not email:
+        return 'email required', 400
+    db = get_db()
+    try:
+        db.execute('INSERT INTO users (email, name, consent) VALUES (?, ?, ?)', (email, name, consent))
+        db.commit()
+    except sqlite3.IntegrityError:
+        return 'user exists', 400
+    return 'added'
+
+@app.route('/create_campaign', methods=['POST'])
+def create_campaign():
+    name = request.form.get('name') or f'Campaign {datetime.utcnow().isoformat()}'
+    db = get_db()
+    cur = db.execute('INSERT INTO campaigns (name, created_at) VALUES (?, ?)', (name, datetime.utcnow().isoformat()))
+    db.commit()
+    return jsonify({'campaign_id': cur.lastrowid})
+
+@app.route('/send_campaign/<int:campaign_id>', methods=['POST'])
+def send_campaign(campaign_id):
+    subject = request.form.get('subject', 'Security Awareness')
+    body_template = request.form.get('body') or EMAIL_TEMPLATE
+    db = get_db()
+    # store message template
+    cur = db.execute('INSERT INTO messages (campaign_id, subject, body_template, sent_at) VALUES (?, ?, ?, ?)',
+                     (campaign_id, subject, body_template, datetime.utcnow().isoformat()))
+    msg_id = cur.lastrowid
+    db.commit()
+
+    # fetch consenting users only
+    users = db.execute('SELECT * FROM users WHERE consent = 1').fetchall()
+    if not users:
+        return 'no consenting users', 400
+
+    # send emails
+    for u in users:
+        token = str(uuid.uuid4())
+        link = url_for('track_click', token=token, _external=True)
+        body = render_template_string(body_template, name=u['name'] or u['email'], link=link)
+        # add event placeholder for delivery
+        db.execute('INSERT INTO events (user_id, message_id, event_type, token, created_at) VALUES (?, ?, ?, ?, ?)',
+                   (u['id'], msg_id, 'sent', token, datetime.utcnow().isoformat()))
+        db.commit()
+        # prepare email
+        email = EmailMessage()
+        email['Subject'] = subject
+        email['From'] = FROM_ADDR
+        email['To'] = u['email']
+        # append an invisible image that pings the open tracker
+        open_url = url_for('track_open', event_id=db.execute('SELECT id FROM events WHERE token = ? AND user_id = ?', (token, u['id'])).fetchone()[0], _external=True)
+        email.set_content(body + f"\n\n<img src='{open_url}' alt=''/>", subtype='html')
+
+        # send via SMTP (respect rate limits and lab-only use)
+        try:
+            with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as smtp:
+                smtp.starttls()
+                if SMTP_USER and SMTP_PASS:
+                    smtp.login(SMTP_USER, SMTP_PASS)
+                smtp.send_message(email)
+        except Exception as e:
+            print('SMTP error', e)
+
+    return jsonify({'message_id': msg_id, 'sent_to': len(users)})
+
+@app.route('/track/open/<int:event_id>.png')
+def track_open(event_id):
+    # log open event
+    db = get_db()
+    ev = db.execute('SELECT * FROM events WHERE id = ?', (event_id,)).fetchone()
+    if ev:
+        log_event(ev['user_id'], ev['message_id'], 'open', ev['token'])
+    # return a 1x1 transparent PNG
+    png = io.BytesIO()
+    # simple 1x1 PNG binary
+    png.write(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0cIDATx\x9cc``\x00\x00\x00\x04\x00\x01\x0c\n\x02\x15\x00\x00\x00\x00IEND\xaeB`\x82')
+    png.seek(0)
+    return send_file(png, mimetype='image/png')
+
+@app.route('/track/click/<token>')
+def track_click(token):
+    db = get_db()
+    ev = db.execute('SELECT * FROM events WHERE token = ?', (token,)).fetchone()
+    if ev:
+        log_event(ev['user_id'], ev['message_id'], 'click', token)
+    return render_template_string(LANDING_PAGE)
+
+@app.route('/dashboard/<int:campaign_id>')
+def dashboard(campaign_id):
+    db = get_db()
+    # basic metrics
+    total_sent = db.execute('SELECT COUNT(*) FROM messages m JOIN events e ON m.id = e.message_id JOIN campaigns c ON m.campaign_id = c.id WHERE c.id = ? AND e.event_type = ?', (campaign_id, 'sent')).fetchone()[0]
+    total_opens = db.execute('SELECT COUNT(DISTINCT user_id) FROM events e JOIN messages m ON e.message_id = m.id WHERE m.campaign_id = ? AND e.event_type = ?', (campaign_id, 'open')).fetchone()[0]
+    total_clicks = db.execute('SELECT COUNT(DISTINCT user_id) FROM events e JOIN messages m ON e.message_id = m.id WHERE m.campaign_id = ? AND e.event_type = ?', (campaign_id, 'click')).fetchone()[0]
+
+    open_rate = (total_opens / total_sent * 100) if total_sent else 0
+    click_rate = (total_clicks / total_sent * 100) if total_sent else 0
+
+    return jsonify({'campaign_id': campaign_id, 'sent': total_sent, 'opens': total_opens, 'clicks': total_clicks, 'open_rate_pct': open_rate, 'click_rate_pct': click_rate})
+
+if __name__ == '__main__':
+    if not os.path.exists(APP_DB):
+        with app.app_context():
+            init_db()
+    app.run(host='0.0.0.0', port=5000, debug=True)
